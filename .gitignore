@@ -1,0 +1,49 @@
+# Python cache & env
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+env/
+.venv*/
+.env
+instance/
+# Deep Learning models & checkpoints
+checkpoints/
+*.pth
+*.ckpt
+*.pt
+*.h5
+
+# Build, dist, packaging
+build/
+dist/
+*.egg-info/
+*.egg
+*.whl
+
+# Data 
+Data/
+data/
+*.sqlite3
+*.zip
+*.tar.gz
+*.csv
+*.bak
+*.tmp
+*.old
+
+# IDE, OS-specific
+.vscode/
+.idea/
+.DS_Store
+*.log
+*.swp
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 🔧 Configs 
+sam2.1_hiera_t.yaml
+sam2.1_hiera_tiny.pt
+*.pt
+*.yaml
