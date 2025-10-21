@@ -19,7 +19,9 @@ def CCA_Analysis(orig_image,predict_image,erode_iteration,open_iteration):
     image=cv2.morphologyEx(image, cv2.MORPH_OPEN, kernel1,iterations=open_iteration )
     image = cv2.filter2D(image, -1, kernel_sharpening)
     image=cv2.erode(image,kernel1,iterations =erode_iteration)
-    image=cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    #image=cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if len(image.shape) == 3 and image.shape[2] == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     thresh = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
     labels=cv2.connectedComponents(thresh,connectivity=8)[1]       
     a=np.unique(labels)
@@ -75,8 +77,3 @@ def CCA_Analysis(orig_image,predict_image,erode_iteration,open_iteration):
         cv2.putText(image2, "{:.1f}".format(label),(int(tltrX - 35), int(tltrY - 5)), cv2.FONT_HERSHEY_SIMPLEX,0.65, color, 2)
     teeth_count=count2
     return image2,teeth_count
-
-
-
-
-

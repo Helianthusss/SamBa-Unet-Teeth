@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sam2.build_sam import build_sam2
+from torch.utils.checkpoint import checkpoint
 
 
 class VSSBlock(nn.Module):
@@ -141,7 +142,7 @@ class SAMbaUNet(nn.Module):
         self,
         sam2_cfg="sam2.1_hiera_t.yaml",
         sam2_ckpt="sam2.1_hiera_tiny.pt",
-        dummy_size=(1, 3, 512, 512)
+        dummy_size=(1, 3, 256, 256)
     ):
         """
         Builds model using SAM2 encoder. This initializer runs a single dummy pass
@@ -150,18 +151,18 @@ class SAMbaUNet(nn.Module):
         """
         super().__init__()
 
-        # 1️⃣ Load encoder (SAM2)
+        # Load encoder (SAM2)
         sam2_model = build_sam2(sam2_cfg, sam2_ckpt)
         sam2_model.eval()
         self.encoder = sam2_model.image_encoder
 
-        # 2️⃣ Lấy thiết bị (device) hiện tại của encoder
+        # Lấy thiết bị (device) hiện tại của encoder
         try:
             encoder_device = next(self.encoder.parameters()).device
         except StopIteration:
             encoder_device = torch.device("cpu")
 
-        # 3️⃣ Hàm unwrap nested lists/tuples trả về bởi encoder
+        # Hàm unwrap nested lists/tuples trả về bởi encoder
         def unwrap(f):
             while isinstance(f, (list, tuple)):
                 if len(f) == 0:
@@ -169,7 +170,7 @@ class SAMbaUNet(nn.Module):
                 f = f[0]
             return f
 
-        # 4️⃣ Dummy forward để infer số kênh (đưa dummy lên đúng device)
+        # Dummy forward để infer số kênh (đưa dummy lên đúng device)
         with torch.no_grad():
             dummy = torch.randn(dummy_size, device=encoder_device)
             feats = self.encoder(dummy)
@@ -180,16 +181,17 @@ class SAMbaUNet(nn.Module):
         if len(chs) < 3:
             raise RuntimeError(f"Expected encoder to produce >=3 stages, got {len(chs)}")
 
-        # 5️⃣ Gán channel cho từng stage
+        # Gán channel cho từng stage
         c1, c2, c3 = chs[0], chs[1], chs[2]
         c4 = chs[3] if len(chs) > 3 else c3
 
-        # 6️⃣ Xây dựng các block
+        # Xây dựng các block
         self.hoacm1 = HOACM(c1)
         self.hoacm2 = HOACM(c2)
         self.hoacm3 = HOACM(c3)
         self.hoacm4 = HOACM(c4)
 
+        # Decoder Blocks
         self.up1 = DynamicFeatureFusionRefiner(c4, c3)
         self.vss1 = VSSBlock(c3)
         self.up2 = DynamicFeatureFusionRefiner(c3, c2)
@@ -203,48 +205,62 @@ class SAMbaUNet(nn.Module):
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, x):
-        # Nếu ảnh đầu vào là grayscale (1 kênh) → replicate 3 kênh
         if x.shape[1] == 1:
             x = x.repeat(1, 3, 1, 1)
         x = x.float()
-
-        feats = self.encoder(x)
+        
+        # Lấy kích thước mục tiêu trước khi encoder có thể làm thay đổi kích thước
+        target_h, target_w = x.shape[2:]
+        
+        # Encoder chạy trong no_grad() và autocast()
+        with torch.no_grad(), torch.cuda.amp.autocast():
+            feats = self.encoder(x)
+        
         feats_list = list(feats.values()) if isinstance(feats, dict) else list(feats)
-
-        # unwrap nested lists/tuples
+        
         def unwrap(f):
             while isinstance(f, (list, tuple)):
                 f = f[0]
             return f
-
+        
         feats_list = [unwrap(f) for f in feats_list]
         n_feats = len(feats_list)
-        assert n_feats >= 3
-
         f1, f2, f3 = feats_list[:3]
         f4 = feats_list[3] if n_feats > 3 else feats_list[2]
-
-        # Apply HOACM blocks
-        f1 = self.hoacm1(f1)
-        f2 = self.hoacm2(f2)
-        f3 = self.hoacm3(f3)
-        f4 = self.hoacm4(f4)
-
-        # Decoder (upsample + skip connections)
+        
+        del feats
+        torch.cuda.empty_cache()
+        
+        # HOACM (sử dụng checkpoint để tiết kiệm VRAM)
+        f1 = checkpoint(self.hoacm1, f1, use_reentrant=False)
+        f2 = checkpoint(self.hoacm2, f2, use_reentrant=False)
+        f3 = checkpoint(self.hoacm3, f3, use_reentrant=False)
+        f4 = checkpoint(self.hoacm4, f4, use_reentrant=False)
+        
+        # Decoder - VSSBlock sử dụng Checkpoint
         x = self.up1(f4)
         f3 = F.interpolate(f3, size=x.shape[2:], mode='bilinear', align_corners=False)
-        x = self.vss1(x + f3)
-
+        x = x + f3
+        x = checkpoint(self.vss1, x, use_reentrant=False)
+        
         x = self.up2(x)
         f2 = F.interpolate(f2, size=x.shape[2:], mode='bilinear', align_corners=False)
-        x = self.vss2(x + f2)
-
+        x = x + f2
+        x = checkpoint(self.vss2, x, use_reentrant=False)
+        
         x = self.up3(x)
         f1 = F.interpolate(f1, size=x.shape[2:], mode='bilinear', align_corners=False)
-        x = self.vss3(x + f1)
-
+        x = x + f1
+        x = checkpoint(self.vss3, x, use_reentrant=False)
+        
         x = self.up4(x)
-        x = self.vss4(x)
-
-        out = self.sigmoid(self.final(x))
-        return out
+        x = checkpoint(self.vss4, x, use_reentrant=False)
+        
+        # Lớp phân loại cuối cùng
+        x = self.final(x)
+        
+        # ĐẢM BẢO KÍCH THƯỚC ĐẦU RA (outputs) KHỚP VỚI KÍCH THƯỚC MẶT NẠ (masks)
+        if x.shape[2] != target_h or x.shape[3] != target_w:
+            x = F.interpolate(x, size=(target_h, target_w), mode='bilinear', align_corners=False)
+            
+        return self.sigmoid(x)
